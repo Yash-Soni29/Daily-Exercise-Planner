@@ -3156,19 +3156,16 @@
                 setTimeout(() => stepsGpsMap && stepsGpsMap.invalidateSize(), 150);
             }
 
-            function startStepsGpsTracking() {
-                if (!('geolocation' in navigator)) {
-                    setGpsStatus('GPS is not available on this device/browser');
-                    return false;
-                }
+            async function startStepsGpsTracking() {
                 if (stepsGpsWatchId !== null) return true;
-
+                const native = isCapacitorNativeApp();
+                const geo = native ? window.Capacitor?.Plugins?.Geolocation : null;
                 initStepsGpsMap();
                 stepsGpsLastPosition = null;
                 stepsGpsFirstFix = false;
-                setGpsStatus('Waiting for GPS location permission and first fix…');
+                setGpsStatus('Requesting location permission…');
 
-                stepsGpsWatchId = navigator.geolocation.watchPosition(position => {
+                const onPosition = (position) => {
                     const c = position.coords;
                     const accuracy = Number(c.accuracy);
                     if (!Number.isFinite(c.latitude) || !Number.isFinite(c.longitude)) return;
@@ -3176,190 +3173,199 @@
                         setGpsStatus(`GPS accuracy is weak (${Math.round(accuracy || 0)} m) • waiting for a better fix`);
                         return;
                     }
-
-                    const current = {
-                        latitude: c.latitude,
-                        longitude: c.longitude,
-                        timestamp: position.timestamp || Date.now()
-                    };
-
+                    const current = { latitude: c.latitude, longitude: c.longitude, timestamp: position.timestamp || Date.now() };
                     if (!stepsGpsFirstFix) {
                         stepsGpsFirstFix = true;
                         stepsGpsLastPosition = current;
                         if (window.L && stepsGpsMap) {
                             stepsGpsMap.setView([current.latitude, current.longitude], 17);
                             L.circleMarker([current.latitude, current.longitude], {
-                                radius: 6, color: '#ffffff', weight: 2,
-                                fillColor: '#22c55e', fillOpacity: 1
+                                radius: 6, color: '#ffffff', weight: 2, fillColor: '#22c55e', fillOpacity: 1
                             }).addTo(stepsGpsMap).bindPopup('GPS tracking started');
                         }
                         setGpsStatus(`GPS active • accuracy ±${Math.round(accuracy)} m`);
                         return;
                     }
-
                     const elapsedSec = Math.max(0.1, (current.timestamp - stepsGpsLastPosition.timestamp) / 1000);
                     const segmentMeters = haversineDistanceMeters(stepsGpsLastPosition, current);
                     const speed = segmentMeters / elapsedSec;
-
-                    // Ignore GPS jitter, stale fixes and implausible jumps.
                     if (segmentMeters >= 2.5 && segmentMeters <= 60 && elapsedSec <= 20 && speed <= 3.5) {
                         stepsGpsDistanceKm += segmentMeters / 1000;
                         stepsGpsRoutePoints.push([current.latitude, current.longitude]);
-                        if (stepsGpsRoutePoints.length > 1 && stepsGpsPolyline) {
-                            stepsGpsPolyline.setLatLngs(stepsGpsRoutePoints);
-                        }
+                        if (stepsGpsRoutePoints.length > 1 && stepsGpsPolyline) stepsGpsPolyline.setLatLngs(stepsGpsRoutePoints);
                         if (stepsGpsMap && stepsGpsRoutePoints.length % 3 === 0) {
                             stepsGpsMap.panTo([current.latitude, current.longitude], { animate: true, duration: 0.4 });
                         }
                         renderGpsDistance();
                     }
-
                     stepsGpsLastPosition = current;
                     setGpsStatus(`GPS active • accuracy ±${Math.round(accuracy)} m`);
-                }, error => {
+                };
+                const onError = (error) => {
+                    const code = error?.code;
                     const messages = {
                         1: 'Location permission denied • steps still work without GPS',
                         2: 'GPS position unavailable • move outdoors or check location settings',
                         3: 'GPS timed out • waiting for another fix'
                     };
-                    setGpsStatus(messages[error.code] || 'GPS unavailable • steps still work');
-                }, {
-                    enableHighAccuracy: true,
-                    maximumAge: 1000,
-                    timeout: 15000
-                });
-                return true;
+                    setGpsStatus(messages[code] || error?.message || 'GPS unavailable • steps still work');
+                    if (code === 1) stepsGpsWatchId = null;
+                };
+                try {
+                    if (native) {
+                        if (!geo) {
+                            setGpsStatus('Capacitor Geolocation plugin not available • run npx cap sync android');
+                            return false;
+                        }
+                        let permission = await geo.checkPermissions();
+                        if (permission.location !== 'granted' && permission.coarseLocation !== 'granted') {
+                            permission = await geo.requestPermissions();
+                        }
+                        if (permission.location !== 'granted' && permission.coarseLocation !== 'granted') {
+                            setGpsStatus('Location permission denied • enable it in Android Settings');
+                            return false;
+                        }
+                        stepsGpsWatchId = await geo.watchPosition({
+                            enableHighAccuracy: true, maximumAge: 1000, timeout: 15000
+                        }, (position, error) => {
+                            if (error) onError(error);
+                            else if (position) onPosition(position);
+                        });
+                    } else {
+                        if (!('geolocation' in navigator)) {
+                            setGpsStatus('GPS is not available on this device/browser');
+                            return false;
+                        }
+                        stepsGpsWatchId = navigator.geolocation.watchPosition(onPosition, onError, {
+                            enableHighAccuracy: true, maximumAge: 1000, timeout: 15000
+                        });
+                    }
+                    return true;
+                } catch (err) {
+                    console.warn('GPS permission/start error:', err);
+                    setGpsStatus(err?.message || 'Unable to start GPS • steps can still work');
+                    stepsGpsWatchId = null;
+                    return false;
+                }
             }
 
             function stopStepsGpsTracking() {
-                if (stepsGpsWatchId !== null && 'geolocation' in navigator) {
-                    navigator.geolocation.clearWatch(stepsGpsWatchId);
-                }
+                const watchId = stepsGpsWatchId;
                 stepsGpsWatchId = null;
+                if (watchId !== null) {
+                    if (isCapacitorNativeApp()) {
+                        const geo = window.Capacitor?.Plugins?.Geolocation;
+                        if (geo?.clearWatch) geo.clearWatch({ id: watchId }).catch(err => console.warn('GPS clearWatch error:', err));
+                    } else if ('geolocation' in navigator) {
+                        navigator.geolocation.clearWatch(watchId);
+                    }
+                }
                 stepsGpsLastPosition = null;
                 setGpsStatus(`GPS paused • ${stepsGpsDistanceKm.toFixed(2)} km recorded this session`);
             }
 
             async function startNativeCapacitorPedometer() {
                 if (!isCapacitorNativeApp()) return false;
-                const plugins = window.Capacitor && window.Capacitor.Plugins;
-                const nativePlugin = plugins && (plugins.Pedometer || plugins.StepCounter);
-                if (!nativePlugin) return false;
-
+                const nativePlugin = window.Capacitor?.Plugins?.Pedometer;
+                if (!nativePlugin) {
+                    setStepsSensorStatus('Android step-counter plugin missing • rebuild the Android app after adding PedometerPlugin');
+                    return false;
+                }
                 try {
-                    if (typeof nativePlugin.requestPermissions === 'function') {
-                        const perm = await nativePlugin.requestPermissions();
-                        if (perm && perm.activityRecognition === 'denied') return false;
-                    }
-                    if (typeof nativePlugin.getTodaySteps === 'function') {
-                        const res = await nativePlugin.getTodaySteps();
-                        const count = Number(res?.steps ?? res?.count);
-                        if (!Number.isNaN(count) && count >= 0) applyStepsValueForToday(count, false);
-                    }
-                    if (typeof nativePlugin.addListener === 'function') {
-                        const handle = await nativePlugin.addListener('stepCount', (data) => {
-                            if (!stepsLiveActive) return;
-                            const raw = Number(data?.steps ?? data?.count);
-                            if (Number.isNaN(raw) || raw < 0) return;
-                            if (data?.isTotalToday) {
-                                applyStepsValueForToday(raw, false);
-                            } else {
-                                if (stepsNativeBaseline === null) stepsNativeBaseline = raw;
-                                const inc = raw - stepsNativeBaseline;
-                                if (inc > 0) {
-                                    stepsNativeBaseline = raw;
-                                    incrementStepsBy(inc, false);
-                                }
-                            }
-                        });
-                        stepsNativeUnsub = handle && typeof handle.remove === 'function' ? () => handle.remove() : null;
-                        if (typeof nativePlugin.startUpdates === 'function') await nativePlugin.startUpdates();
-                    } else if (typeof nativePlugin.getTodaySteps === 'function') {
-                        stepsNativePollTimer = setInterval(async () => {
-                            if (!stepsLiveActive) return;
-                            try {
-                                const res = await nativePlugin.getTodaySteps();
-                                const count = Number(res?.steps ?? res?.count);
-                                if (!Number.isNaN(count) && count >= 0) applyStepsValueForToday(count, false);
-                            } catch {}
-                        }, 5000);
-                    } else {
+                    const permission = await nativePlugin.requestActivityPermission();
+                    if (permission?.granted !== true) {
+                        setStepsSensorStatus('Activity recognition permission denied • enable it in Android Settings');
                         return false;
                     }
+                    const initial = await nativePlugin.getTodaySteps();
+                    const count = Number(initial?.steps);
+                    if (Number.isFinite(count) && count >= 0) applyStepsValueForToday(count, false);
 
+                    const handle = await nativePlugin.addListener('stepCount', (data) => {
+                        if (!stepsLiveActive) return;
+                        const raw = Number(data?.steps);
+                        if (Number.isFinite(raw) && raw >= 0) applyStepsValueForToday(raw, false);
+                    });
+                    stepsNativeUnsub = handle && typeof handle.remove === 'function' ? () => handle.remove() : null;
+                    await nativePlugin.startUpdates();
                     stepsLiveActive = true;
                     stepsSensorMode = 'native';
-                    setStepsSensorStatus('Synced live with Android step sensor + cloud');
+                    setStepsSensorStatus('Android hardware step counter active • synced with cloud');
                     renderCircularStepsCounter();
                     return true;
                 } catch (err) {
-                    console.warn('Native step plugin fallback to motion sensor:', err);
+                    console.warn('Android hardware pedometer unavailable:', err);
+                    setStepsSensorStatus(err?.message || 'Android hardware step counter unavailable');
                     return false;
                 }
             }
 
             async function startLiveStepTracking(fromUserGesture = true) {
                 if (stepsLiveActive) return;
+                const nativeApp = isCapacitorNativeApp();
+                const gpsStarted = await startStepsGpsTracking();
+                if (!gpsStarted) console.info('GPS did not start; step tracking can continue.');
 
-                // GPS provides route distance; it does not replace the step sensor.
-                startStepsGpsTracking();
                 const usedNative = await startNativeCapacitorPedometer();
                 if (usedNative) {
                     safeStorage.set(STEPS_LIVE_PREF_KEY, 'true');
-                    if (fromUserGesture) showToast('Live step sync started!');
+                    if (fromUserGesture) showToast('Live hardware step tracking started!');
                     return;
                 }
-
+                // On Android, never fall back to shake-sensitive device-motion counting.
+                if (nativeApp) {
+                    stopStepsGpsTracking();
+                    stepsLiveActive = false;
+                    stepsSensorMode = 'idle';
+                    safeStorage.set(STEPS_LIVE_PREF_KEY, 'false');
+                    setStepsSensorStatus('Hardware step counter could not start • check Activity Recognition permission and device sensor');
+                    renderCircularStepsCounter();
+                    if (fromUserGesture) showToast('Hardware step tracking unavailable');
+                    return;
+                }
                 if (typeof window.DeviceMotionEvent === 'function') {
                     if (typeof window.DeviceMotionEvent.requestPermission === 'function') {
                         if (!fromUserGesture) return;
                         try {
                             const perm = await window.DeviceMotionEvent.requestPermission();
                             if (perm !== 'granted') {
-                                setStepsSensorStatus('Motion permission denied — use +100 / +500 or Edit');
+                                setStepsSensorStatus('Motion permission denied — use manual step entry');
                                 showToast('Motion sensor permission denied');
                                 return;
                             }
                         } catch (err) {
                             console.warn('Motion permission error:', err);
-                            setStepsSensorStatus('Motion sensor blocked — real-time cloud sync ready');
+                            setStepsSensorStatus('Motion sensor blocked — manual step entry is available');
                             return;
                         }
                     }
-
                     stepsLiveActive = true;
                     stepsSensorMode = 'motion';
                     stepsSensorEventSeen = false;
                     stepsAboveThreshold = false;
                     safeStorage.set(STEPS_LIVE_PREF_KEY, 'true');
-
                     if (!stepsMotionListenerAttached) {
                         window.addEventListener('devicemotion', handleDeviceMotionStep);
                         stepsMotionListenerAttached = true;
                     }
-
-                    setStepsSensorStatus('Checking motion sensor...');
+                    setStepsSensorStatus('Browser motion sensor active • accuracy may vary');
                     renderCircularStepsCounter();
-
                     clearTimeout(stepsMotionWatchdog);
                     stepsMotionWatchdog = setTimeout(() => {
                         if (stepsLiveActive && !stepsSensorEventSeen) {
                             stepsSensorMode = 'cloud-only';
-                            setStepsSensorStatus('No motion sensor on this device — real-time cloud sync active');
+                            setStepsSensorStatus('No motion sensor available • manual step entry is available');
                             renderCircularStepsCounter();
                         }
                     }, 2500);
-
-                    if (fromUserGesture) showToast('Real-time step sync enabled!');
+                    if (fromUserGesture) showToast('Live step sync enabled');
                     return;
                 }
-
                 stepsLiveActive = true;
                 stepsSensorMode = 'cloud-only';
                 safeStorage.set(STEPS_LIVE_PREF_KEY, 'true');
-                setStepsSensorStatus('No motion sensor on this device — real-time cloud sync active');
+                setStepsSensorStatus('No step sensor available • manual step entry is available');
                 renderCircularStepsCounter();
-                if (fromUserGesture) showToast('Cloud step sync active');
             }
 
             function stopLiveStepTracking(updatePref = true) {
@@ -3379,6 +3385,12 @@
                 if (stepsNativeUnsub) {
                     try { stepsNativeUnsub(); } catch {}
                     stepsNativeUnsub = null;
+                }
+                if (isCapacitorNativeApp()) {
+                    const pedometer = window.Capacitor?.Plugins?.Pedometer;
+                    if (pedometer?.stopUpdates) {
+                        pedometer.stopUpdates().catch(err => console.warn('Pedometer stop error:', err));
+                    }
                 }
                 if (stepsMotionListenerAttached) {
                     window.removeEventListener('devicemotion', handleDeviceMotionStep);
